@@ -61,7 +61,7 @@ scipy.stats import: 1.299 s
 | 门禁/复核执行链（gates_config 的脚本 + analysis.py + eval + tests，含 import 闭包） | 12 | **3089** | 19.6% |
 | 其中 `experiments/extract_v41_effort_evidence.py`（被门禁直接调用） | 1 | 532 | 3.4% |
 | 零引用脚本（全仓 grep 文件名除自身外 0 命中），如 check_judge_calibration / draft_rebuttal / switch_project / validate_judge_output | 13 | **1804** | 11.4% |
-| 一次性实验驱动（不在任何执行链，只产出一次 results/） | 17 | **5281** | 33.5% |
+| 一次性实验驱动（不在任何执行链，只产出一次 results/） | 17 | **5281** | 33.5%（`wc -l` 逐文件口径） |
 
 一半是 7884 行，而执行链只有 3621 行 ⇒ 想「删一半」必须删掉 17 个一次性实验驱动 + 13 个零引用人工工具 + `anc/` 归档。这些正是 `CLAIM_LEDGER.md`（251 KB）与 `evidence_manifest.json` 里每条主张的出处，删掉等于把「可复算」这个功能面砍掉 —— 通用约束第 2 条直接作废。
 
