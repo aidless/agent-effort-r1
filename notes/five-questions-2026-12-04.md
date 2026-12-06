@@ -1,215 +1,210 @@
-# agent-effort-r1 · 五问 full 级 · 2026-12-04
+# agent-effort-r1 · 五问 full 级（独立复测版） · 2026-12-04
 
-题面：`python3 scripts/five_questions.py prompt --project agent-effort-r1`（唯一载体 `.agent-memory/prompts/five-questions.md`）。
-审计基线：本仓 `HEAD=92048d6`，开工时 `git status --porcelain` 有 12 个未提交改动（含 `paper/main.tex`、`paper/main.pdf`、`paper/tables/allocation.tex`）。所有实验在 `/tmp/fq_effort/` 副本与进程内插桩完成，**报告落盘前对功能代码的唯一改动见第 3 节 §3.4（已本地 commit `a79fbf3`，未 push）**。
+<!-- 来源: 本文件所有数字均由本轮实跑命令产出，行内标注；审计对象 `HEAD=061071902374`，工作树 11 个 M + 1 个未跟踪 .bak -->
 
-## 基线（改动前，全部可复算）
+题面唯一载体：`python3 scripts/five_questions.py prompt --project agent-effort-r1`（正文在 `.agent-memory/prompts/five-questions.md`）。
+审计对象：本仓 `HEAD=061071902374`（`git rev-parse --short=12 HEAD`），开工时 `git status --porcelain` 为 11 个 `M`（`paper/main.tex`、`paper/main.pdf`、`paper/main.fls`、`paper/main.fdb_latexmk`、`paper/tables/allocation.tex`、`reports/{compile,hallucination,stats,style,taint,tmlr}.md`）+ 1 个未跟踪 `paper/main.tex.bak-20261124T075806Z-before-v2-a8`。
+**只审不改**：功能代码/数据零改动；`git diff --stat results/` 为空（`results/stats.json` 与 HEAD 逐字节相同，sha256 `60388d9b98ff…`）。所有插桩/变体在 `/tmp/fq_*` 副本完成，未 commit、未 push。唯一的仓内副作用是跑门禁本身会重写 `reports/*.md`（既有行为，见 §3.9），该 6 个文件开工前已是 `M`。
 
-| 命令 | 结果 |
-|---|---|
-| `python3 -m pytest -q tests` | `2 passed in 1.94s` |
-| `python3 analysis.py .` | 2.66 / 1.97 / 1.77 s（冷/热/热），maxrss 103548 KB，`recompute checks passed: True` |
-| `python3 eval/run_cases.py` | **19/20**，`[FAIL] DOC-02 docs-paper: 未命中`，wall 3.46–4.02 s |
-| `python3 scripts/run_acceptance_gates.py gates_config.json` | **18/31 PASS**，`exit 1`，wall 7.52 s，`config_sha256=8ad1dbccfa5e…` |
-| `python3 scripts/check_h4_claims.py . --selftest`（Makefile `eval` 目标） | exit 0，0.09 s，4 条注入反证全被拒 |
+## verifier（逐条可复跑的判据）
+
+```
+python3 scripts/resource-guard.py --check                        -> exit 2（crit，磁盘闸）
+python3 -m pytest -q tests                                       -> 2 passed in 6.77s
+python3 analysis.py .                                            -> recompute checks passed: True，wall 4.52 s
+python3 eval/run_cases.py                                        -> 19/20，exit 1，wall 4.77 s
+python3 scripts/run_acceptance_gates.py gates_config.json        -> TOTAL: 18/31 PASS，exit 1，wall 17.70 s
+python3 scripts/build_evidence_manifest.py . --verify evidence_manifest.json
+                                                                 -> 131 PASS / 20 FAIL / 30 WARN，exit 1
+python3 scripts/check_tmlr_compliance.py .                       -> 17 findings / 13 failures，exit 1
+python3 scripts/run_acceptance_gates.py --selftest               -> file_exists present=True absent=False: PASS（只覆盖 1/6 类）
+```
 
 ---
 
-## 第 1 节：性能 ×100 —— **不采纳**（实测 **2.77×**，100× 在算术上不可达）
+## 第 1 节：性能 ×100 —— **不采纳**（实测中位 **4.01×**，100× 在算术上不可达）
 
-### 基线分解
-`analysis.py .` 热态 1.77 s。进程内插桩（`/tmp/fq_effort/timed/analysis.py`，计时包住 `exact_ci()` 的 scipy 导入）：
+### 基线分解（先测再动手）
+本机不是干净机器：`python3 scripts/resource-guard.py --check` 报 **exit 2**，`--once --json` 唯一 reason 是 **磁盘 `/` 已用 95.81%、只剩 19.38G**（`来源: python3 scripts/resource-guard.py --once --json`）。故所有重活 `nice -n 10`。
 
-```
-scipy.stats import: 1.310 s
-scipy.stats import: 1.371 s
-scipy.stats import: 1.299 s
-（第二次调用起 0.000 s —— 模块已缓存）
-```
+冷启动/导入地板（`/tmp/fq_effort_work`，各 2–3 次）：
 
-即 `analysis.py:44-57` 的 `exact_ci()` 里那一行 **`from scipy.stats import binomtest`（analysis.py:52）占 1.8 s 总时长的 73%**，而它只用到「二项分布尾概率」这一件事。
+| 开销 | 实测 |
+|---|---|
+| `python3 -c pass` | `0.10 s` |
+| `import numpy` | `0.43–0.49 s` |
+| `import scipy.stats` | `2.70–2.91 s` |
+| `results/` 20 个 json 全载入 | `0.1901 s` |
+
+`analysis.py .` 实测 `wall=4.52 s user=1.75 sys=0.19 maxrss=102708 KB`（`来源: /usr/bin/time -v python3 analysis.py .`）。cProfile 显示瓶颈是单一 import：`2208824 function calls in 26.387 seconds`，其中 `analysis.py:44(exact_ci)` 15 次调用 cumtime `23.966 s`，`_stats_py.py:1(<module>)` 占 `20.777 s`（`来源: python3 -m cProfile -s cumtime analysis.py .`）。即 **`analysis.py:52` 的 `from scipy.stats import binomtest` 就是全部**，而它只用到「二项分布精确置信区间」一件事。
 
 ### 反事实实现与实测
-`/tmp/fq_effort/analysis_noscipy.py`：用 `math.lgamma` + 二分法手写 Clopper–Pearson（80 次迭代，k=0 → lo=0，k=n → hi=1）。
+变体 `analysis_noscipy.py`：`math.lgamma` + Lentz 连分式 `_betacf` + 二分 90 次手写 Clopper–Pearson（k=0→lo=0，k=n→hi=1）。
 
-- 数值正确性：**15 组 (k,n) 与 `scipy.stats.binomtest` 的最大绝对差 4.44e-16**；15 次调用合计 6.06 ms。
-- 端到端：orig `2.66/1.97/1.77 s` vs fast `0.69/0.84/0.62 s`（热态 **1.77 → 0.65 s = 2.77×**），maxrss 103548 → 55272 KB。
-- 产物等价：`results/stats.json` 的 payload（`round(x,12)` 归一后）**完全相等**；仅 13 处区间端点末位差 1 ULP（`0.36941664755281917` → `…92`、`0.6305833524471808` → `…04`，|Δ|≤4.4e-16），字节 24892 vs 24889。`tests/test_recompute.py:15` 的 `normalize()` 正是 `round(x,12)`，故仍判等（实测 `pytest` 2 passed）。
+- 数值正确性：**104 组 (k,n) 与 `scipy.stats.binomtest(...).proportion_ci(method="exact")` 最大绝对差 `6.661338147750939e-16`**（最差在 `(17,48)`），104 次调用合计 `3.62 s`（`来源: /tmp/fq_effort_work/equiv.py`）。
+- 端到端交替 A/B 各 5 跑（避免机器抖动污染）：orig `[3.72,3.13,2.52,2.68,3.40]` 中位 **3.13 s**；fast `[0.75,0.86,0.60,0.78,1.20]` 中位 **0.78 s** ⇒ **speedup 中位 4.01×**，区间 2.10–6.20×（`来源: /tmp/fq_effort_work/ab.txt`）。
+- 内存：`maxrss 102840 → 55708 KB`（`来源: /usr/bin/time -v`）。
+- 产物等价：原版与变体各跑一次得 `stats.json`，**13 个标量差 ≤ 1 ULP**（最大 `1.6653345369377348e-16`，全部落在 `E3_loop/curve/*/success_rate_ci95_units/{lo95,hi95}` 与 `by_budget_schedule/*/…`）。`tests/test_recompute.py:16-18` 的 `normalize()` 正是 `round(value, 12)`，故 `pytest` 仍 `2 passed`（`来源: /tmp/fq_effort_work` 全量比对脚本，sha256 A=`60388d9b98ff…` vs B=`de70c3f060b3…`）。
 
 ### 为什么 100× 不可能
-剩 0.65 s = python 启动 0.11 s（`python3 -c pass`）+ numpy 导入 0.10–0.21 s + 四次 JSON 载入 0.008 s + `boot_ci` 38 次 0.15–0.25 s。
-`1.8 / 100 = 0.018 s < 单次解释器启动 0.11 s` ⇒ **无论算法怎么优化都到不了 100×**，天花板约 2.8×（若再把 38 次 bootstrap 也内联，约 3.5×）。
+`100×` 要求把 3.13 s 压到 `0.031 s`，而**单次解释器启动就是 0.10 s**、`import numpy` 另占 0.43–0.49 s ⇒ 无论算法怎么改都到不了。去 scipy 后剩 `~0.78 s`，其中启动 0.10 s + numpy 0.45 s + json 0.19 s，已占 95%（`来源: 上述四处实测`）；实测天花板 **4.01×**，把 `boot_ci` 38 次（cProfile 0.217 s）再向量化极限约 5×。
 
-### 被测量推翻的猜测（记下来，防下次重犯）
-`scripts/stats.py:176-178` 的 `[np.mean(rng.choices(...)) for _ in range(n_boot)]` 看起来有 100× 空间。实测（960 值 × 1000 次重采样，各 3 次取最小）：循环 103.2 ms / `a[idx].mean(axis=1)` 48.1 ms / `a[idx].sum(axis=1)/n` 31.5 ms = **2.1–3.3×**。瓶颈在 `rng.integers(0,960,(1000,960))` 的 5.7 ms + 内存带宽，不在 Python 循环。
-
-### 顺带测到的同源瓶颈（不进本轮改动）
-`eval/run_cases.py` 3.5 s 里 **1596.6 ms 来自单条 SP-01**（`from scripts.stats import mcnemar_scipy` → `scripts/stats.py:54` 的 lazily `from scipy.stats import binomtest`），E1-01 193.3 ms（numpy 导入），其余 16 条合计 < 50 ms。同一处依赖，同一份收益。
-
-**裁决：不采纳「100×」这个目标；采纳「scipy → 手写 Clopper–Pearson」这一项 2.77×（改动 20 行，产物 12 位内等价）。**
+**裁决：不采纳「100×」；采纳「scipy → 手写 Clopper–Pearson」这一项实测 4.01×（+20 行变体，12 位内等价，13 个 ULP 末位差需作者确认）。**
 
 ---
 
-## 第 2 节：删掉一半代码 —— **不采纳**（删的一半只可能是证据与实验，等于删功能面）
+## 第 2 节：删掉一半代码 —— **不采纳**（能删的那一半全是证据与实验，等于砍功能面）
 
-计数（`find` + `wc` 实测）：全仓 **61 个 .py，15767 行**（scripts 8023 / experiments 5813 / analysis.py 289 / eval 160 / tests 41）。
+计数口径两套并存，都写清（`来源: /tmp/fq_del/repo` 实测）：
 
-按「谁在验收链上」分类（脚本用 AST import 闭包展开本地模块）：
+| 口径 | 结果 |
+|---|---|
+| `wc -l` 按文件求和 | **61 个 .py / 15781 行** |
+| `read_bytes().count(b"\n")` 求和 | **15776 行**（差 5 行 = 末行无换行的文件） |
+| 目录切片 | `scripts/` 38 文件 8023 行、`experiments/` 18 文件 5827 行、`analysis.py` 289、`eval/run_cases.py` 160、`tests/test_recompute.py` 41、`anc/` 2 个 py 1436 行 |
 
-| 类别 | 文件 | 行数 | 占比 |
+按「谁在真被执行」做 AST import 闭包可达性（`来源: /tmp/fq_del/repo/reach.py`）：
+
+| 种子口径 | 可达文件 | 可达行 | 占比 |
 |---|---|---|---|
-| 门禁/复核执行链（gates_config 的脚本 + analysis.py + eval + tests，含 import 闭包） | 12 | **3089** | 19.6% |
-| 其中 `experiments/extract_v41_effort_evidence.py`（被门禁直接调用） | 1 | 532 | 3.4% |
-| 零引用脚本（全仓 grep 文件名除自身外 0 命中），如 check_judge_calibration / draft_rebuttal / switch_project / validate_judge_output | 13 | **1804** | 11.4% |
-| 一次性实验驱动（不在任何执行链，只产出一次 results/） | 17 | **5281** | 33.5%（`wc -l` 逐文件口径） |
+| CI 实跑（`analysis.py`,`run_cases.py`,`test_recompute.py`,`stats.py`） | 4/61 | 741/15781 | **4.7%** |
+| 文档口径（+`run_acceptance_gates.py` + `gates_config` 20 条 cmd + `Makefile`/`README` 提到的 .py，共 15 种子） | 15/61 | 4048/15781 | **25.7%** |
+| 不可达（文档口径） | 46 | 11733 | `experiments/` 18 文件 6466 行 + `scripts/` 28 文件 5267 行 |
 
-一半是 7884 行，而执行链只有 3621 行 ⇒ 想「删一半」必须删掉 17 个一次性实验驱动 + 13 个零引用人工工具 + `anc/` 归档。这些正是 `CLAIM_LEDGER.md`（251 KB）与 `evidence_manifest.json` 里每条主张的出处，删掉等于把「可复算」这个功能面砍掉 —— 通用约束第 2 条直接作废。
+「一半」是 7889 行，而文档口径可达只有 4048 行 ⇒ **想删一半，必须删掉 11733 行不可达代码中的绝大部分**，而这些正是 `CLAIM_LEDGER.md`（`251736 B`）与 `evidence_manifest.json`（`31770 B`）里每条主张的出处（`来源: ls -l CLAIM_LEDGER.md evidence_manifest.json`）。通用约束第 2 条（不许删功能凑指标）直接作废。
 
-**真死代码**：只找到 1 处低风险冗余（`scripts/verify_tree_diff.py` 等零引用脚本是「人工工具」，不是死码，删了会削弱审稿时的取证能力）。**裁决：不采纳。**
+**真死代码只有一小块**（AST 定义 vs 全仓 Name/Attribute 引用）：`scripts/stats.py` 零引用 7 个函数 = `wilcoxon_signed_rank`(65-107)、`friedman_nemenyi`(114-147)、`summarize_multi_seed`(189-208)、`breslow_day`(232-298)、`plot_critical_difference`(305-369)、`plot_forest`(372-408)、`win_tie_loss`(425-441)，共 **283 行**（`来源: python3 -c AST 扫描`）。删后实测：`scripts/stats.py` **441 → 158 行**，全仓 `15776 → 15493 行 `，且 `pytest` `2 passed in 2.25s`、`eval/run_cases.py` 仍 `19/20`、`analysis.py .` 仍 `monotone: True`（`来源: /tmp/fq_del/repo` 三次回归）。另全仓重复字节组 **25 组**（含 `gates_config.json` ≡ `reports/inherited/gates_config.json`，`experiments/h4_real_llm_gx.py` ≡ `anc/experiments/h4_real_llm_gx.py` 均 sha256 `7e2d56e71950…`）。
+
+**裁决：不采纳「删一半」；采纳「删 `stats.py` 那 7 个死函数（-283 行，可删且回归全绿）」这一小块，且它远不构成一半。**
 
 ---
 
-## 第 3 节：边界与逻辑漏洞 —— **采纳**（6 类逐类扫，命中 5 条真问题，1 条已当场修）
+## 第 3 节：边界与逻辑漏洞 —— **采纳**（六类逐类扫，**7 条可复现真问题**）
 
-### §3.1 【严重】门禁失效开放：目标文件不存在时 `stale_marker_absent` 判 PASS
-`scripts/run_acceptance_gates.py:52-55`：
-
+### §3.1【中·潜在】`stale_marker_absent` 在目标文件不存在时判 PASS（失效开放）
+`scripts/run_acceptance_gates.py:53-55`：
 ```python
-elif c["type"] == "stale_marker_absent":
-    text = "\n".join(pp.read_text(...) for pp in paths if pp.exists())   # 不存在的文件被静默跳过
-    ok = all(m not in text for m in markers)
+elif t == "stale_marker_absent":
+    pp = p(c["path"])
+    text = pp.read_text(encoding="utf-8", errors="ignore") if pp.exists() else ""
+    ok = all(m not in text for m in c["markers"])
 ```
-
-文件不存在 → `""` → `all(m not in "")` = True → **PASS**。这个 check 的语义是「旧结论标记必须已清除」，它与 `file_exists` 是**互斥**的写法：`file_exists` 证明文件在，`stale_marker_absent` 只在文件在时才有意义；文件没了，本该 FAIL（否则「删掉那份带 stale 标记的文件」就是通过门禁的最短路径）。
-
-复现（`/tmp/fq_effort/gates_repro/g.json`，3 条 check：真实干净文件 / **不存在的文件** / 干扰项）：
-
+文件不存在 → `""` → `all(m not in "")` 恒 True → PASS。语义是「旧结论标记必须已清除」，文件没了本该 FAIL（否则「删掉带 stale 标记的文件」就是过门最短路径）。
+复现（`/tmp/fq_effort_repro/g.json`，2 条 check：真干净文件 + **不存在的文件**）：
 ```
-PASS  stale marker gone                                  <- real.tex（真干净）
-PASS  MISSING FILE must not pass                         <- does-not-exist.tex（根本不存在）
-PASS  distractor
-TOTAL: 3/3 PASS
-exit=0
+PASS real clean file
+PASS MISSING FILE must not pass
+TOTAL: 2/2 PASS      REPRO_EXIT=0
 ```
+**口径诚实说明**：当前 `gates_config.json` 只用 2 种类型（`script_runs` 20 + `file_exists` 11，`来源: json.load(gates_config.json)`），故这是**潜在**漏洞、非活跃；但 engine 已实现该类型（`run_acceptance_gates.py:7`），一旦有人加回就立刻失效开放。
 
-### §3.2 【高】门禁锈蚀：31 条 check 里 8 条指向已不存在的外部绝对路径，且 CI 从不跑门禁
-`gates_config.json` 的 7 条 `script_runs` 指向 `/home/liuzewen/.agents/skills/paper-writing-agent/scripts/{novelty_prescan,extract_novelty_claims,novelty_claim_search_gate,freshness_drift}.py`，实测 `ls: cannot access ...: No such file or directory`（展开成 8 个 FAIL）。
-`gates_history.jsonl` 20 条记录，最后一条 `2026-09-12T23:54:52+0800 n_pass=23/23 all_pass=True cfg=ac3167cc3f8f`；今天同一套门禁是 **19/31**（配置 hash 已变 `8ad1dbccfa5e`）。而 `.github/workflows/static-checks.yml` 只跑 compileall + JSON 合法性 + `pytest -q tests`，**从不运行这 31 条验收门禁** ⇒ 门禁从 23/23 掉到 18/31 没有任何人/机器发现。
+### §3.2【中·潜在】`json_value_equals` 负索引静默通过
+`scripts/run_acceptance_gates.py:28-37` 的 `get_jp` 按 `parts` 逐段取下标，未拒负数。复现：`jsonpath="-1"` 对 `[10,20,30]` 取到最后元素 → `PASS neg`（期望非法路径应 FAIL）；越界 `9` → `FAIL`（正确）；对字符串取 `"b"` → `FAIL … string indices must be integers`（fail-closed 正确）。
 
-### §3.3 【高】提交的证据报告与工作树不一致；工作树有 12 个未提交改动（含稿件正文）
-`eval/run-report.json` 提交态写 `total 20 / passed 20 / failed 0`，实测 **19/20**。
-唯一失败项 DOC-02 期望 `paper/main.tex::yields a modeled token-cost ratio of 3\.44`：
+### §3.3【高·活跃】一条坏正则打死整个 eval 套件
+`eval/run_cases.py:104` 的 `re.search(pattern, …)` 无 try。构造一条 `"verify": "README.md::([unclosed"` 的 case → 抛 `re.error: unterminated character set at position 1` traceback 后 `exit 1`（`来源: /tmp/fq_eval_repro`）。19 条好 case 的结论一起丢失，应为「逐条隔离 + 该条记 FAIL」。
 
+### §3.4【高·活跃】`stats.json` 非原子写，读者可读到 0 字节中间态
+`analysis.py:252` 的 `with open(os.path.join(res, "stats.json"), "w", …)` 先截断再流式 `json.dump`。复现（`/tmp/fq_race/race2.py`：只给 `json.dump` 加 1.5 s 延迟，10 ms 轮询读者；`open("w")` 未改）：
 ```
-git show HEAD:paper/main.tex | grep -c "yields a modeled token-cost ratio of 3\.44"   -> 1
-grep -c "yields a modeled token-cost ratio of 3\.44" paper/main.tex                    -> 0
-grep -c "yields a token-cost ratio of 3\.44" paper/main.tex                            -> 1
+RESULT min_size_seen=0 samples=297 parse_fail_on_small=JSONDecodeError: Expecting value: line 1 column 1 (char 0) final=24892
 ```
+即任何「同时读 `results/stats.json` 的门禁/监控」都可能撞到空文件并判红。改法：`tempfile` 同目录写 + `os.replace`（仓库已有多处 `tempfile` 用法可参照 `scripts/verify_taint.py:168-169`）。
 
-即未提交的改动（`paper/main.tex:18`）把 "modeled" 挪进了后置括号 `(modeled / assumption-based, not measured)`。**这条案例是有效探针**（它抓到了真实的措辞改动），过期的是 `eval/run-report.json`——一份 20/20 的绿报告配着一个 19/20 的树，正是「评审看到的是上一次的状态」。
+### §3.5【高·活跃】7 条门禁指向仓库外绝对路径，且 CI 从不跑门禁
+`gates_config.json:230,242,258,269,286,297,314` 的 `cmd[1]` 是 `/home/liuzewen/.agents/skills/paper-writing-agent/scripts/{extract_novelty_claims,novelty_prescan,novelty_claim_search_gate,freshness_drift}.py`，该目录实测 `ls: cannot access …: No such file or directory`（展开为 7 个 FAIL）。
+更贵的是没人发现：`.github/workflows/static-checks.yml` 三步只有 `compileall` + JSON 合法性 + `pytest -q tests`（`来源: sed -n '24,90p' .github/workflows/static-checks.yml`），`pr-checks.yml` 只有 `python -m compileall -q .`；`grep -rn "run_acceptance_gates\|gates_config" .github/workflows/` → **0 命中**。
+漂移留痕：`gates_history.jsonl` 20 条，最后一条 `2026-09-12T23:54:52+0800 n_checks=23 n_pass=23 all_pass=True config_sha256=ac3167cc3f8f…`；今天同一套门禁 `TOTAL: 18/31 PASS`，配置 hash 变成 `8ad1dbccfa5e…`（`来源: tail -1 gates_history.jsonl` 与实跑输出）。**从 23/23 掉到 18/31，没有任何人/机器被通知。**
+附：`script_runs` 超时合计 `7500 s = 125.0 min`（max 900 s = compile gate），`来源: sum(c.get("timeout",300) for c in checks)`——即真的跑一遍要 2 小时，这正是它进不了 CI 的物理原因。
 
-### §3.4 【已修】共享证据路径在搬迁后失效，导致「源引文逐字复核」门禁永久红
-`experiments/extract_v41_effort_evidence.py` 每次 exit 3：
-
+### §3.6【高·活跃】已提交的报告自己把「幻觉扫描」门禁弄红
+`scripts/scan_hallucination.py:225-230` 把任何 `scripts/xxx.py` 形式的 token 当作「必须存在于本仓根」的方法文件，不存在即 `err_files`。而本文件（`notes/five-questions-2026-12-04.md`，已在 `0610719` 提交）第 3 行引用了 `scripts/five_questions.py`——该脚本在**工作区根**、不在项目根。实测 `reports/hallucination.md` 从 `- none` 变成：
 ```
-FATAL: source hash drift: 83ff9378c614… != ac24848a4dee…
+## (E) Hallucinated Methodology: named method files missing
+- scripts/five_questions.py@notes/five-questions-2026-12-04.md
 ```
+并 `exit 1`（`来源: python3 scripts/scan_hallucination.py . --fail-on-error`；重跑两次文件逐字节相同，见 §3.9）。**这是自指的**：写五问报告 → 幻觉门禁红；门禁把「过程文档引用仓库外脚本」误判成「方法文件缺失」。
 
-根因不是文件漂移，是路径：
-
-- `experiments/extract_v41_effort_evidence.py:37-39` 把共享源写成 `<PAPER_DIR>/../_shared/evidence/V41FLASH_TechReport.txt`，只在「本仓在 papers 队列**里面**」时成立；
-- 本仓现在**与队列平级**（真实位置 `<workspace>/papers/_shared/evidence/V41FLASH_TechReport.txt`，`sha256 = ac24848a…`，163821 B，`wc -l = 3791`）；
-- 探不到 → `os.path.exists(REPORT_SHARED)` 为 False → 回落到包内 `evidence/V41FLASH_TechReport.txt`，而该文件是 **867 字节的指针桩**（`# V41FLASH_TechReport.txt (pointer stub)`），`sha256 = 83ff9378…` ⇒ 哈希门必然红。
-
-修复（`a79fbf3`，16 增 2 删，只改路径探测，SHA-256 fail-closed 语义不变）：探两个候选布局 `../_shared` 与 `../papers/_shared`。
-
-验证（改后逐条跑）：
-
+### §3.7【高·活跃】提交的绿报告与工作树不一致（20/20 vs 19/20）
+`eval/run-report.json` 提交态写 `total 20 / passed 20 / failed 0`，其中 `DOC-02 {ok:true}`；实测同一仓库 **19/20**，唯一失败 `[FAIL] DOC-02 docs-paper: 未命中`（`来源: python3 eval/run_cases.py`）。原因是 `eval/cases.jsonl:19` 的断言 `paper/main.tex::yields a modeled token-cost ratio of 3\.44` 已被作者在途改动改掉：
 ```
-$ python3 experiments/extract_v41_effort_evidence.py        -> exit 0
-  sha256(report)      = ac24848a4dee30669b9caac6ca05b62d7186e4c546add099ccc906065288abf3
-  n_lines_lf          = 3791
-  n_page_breaks       = 51
-  quotes              = 40 all substrings found
-  numeric_facts       = 19
-$ git status --porcelain evidence/                          -> （空）
-     ⇒ 重生成的 evidence/v41flash_effort_control.json 与 HEAD 版本逐字节相同
-$ python3 scripts/run_acceptance_gates.py gates_config.json -> TOTAL: 19/31 PASS（原 18/31）
-$ python3 -m pytest -q tests                                -> 2 passed in 1.91s
-$ python3 analysis.py .                                     -> recompute checks passed: True
+git show HEAD:paper/main.tex | grep -c -F "yields a modeled token-cost ratio of 3.44"  -> 1
+grep -c -F "yields a modeled token-cost ratio of 3.44" paper/main.tex                    -> 0
+# 现文（paper/main.tex:18）为：yields a token-cost ratio of 3.44 (modeled / assumption-based, not measured)
 ```
+这条案例是**有效探针**（抓住了真实措辞改动），过期的是那份 20/20 的绿报告。
 
-「重生成产物与提交版逐字节相同」是这次修复最强的判据：它证明被引用的证据从未损坏，坏的只是取数路径。
+### §3.8【中·活跃】TMLR 合规：匿名化真实缺口 + G4 假阳
+`python3 scripts/check_tmlr_compliance.py .` → 17 findings / 13 failures（`来源: 实跑`）：
+- `[G1] FAIL \usepackage[preprint]{tmlr} @ paper/main.tex`（要求无选项 = 去匿名）
+- `[G3] FAIL email '17353895263@163.com'` 与身份块 `\author{Zewen Liu \\ Independent Researcher …` @ `paper/main.tex:12`；同两条也命中 `WORKING_NOTES_ARXIV.md:3` 与本报告 `notes/five-questions-2026-12-04.md:147`
+- `[G4] FAIL real url` 3 条是**假阳**：`https://github.com/aidless/agent-effort-r1/actions/workflows/static-checks.yml @ README.md:3`、`…/security/advisories/new @ SECURITY.md:9`、`https://docs.pytest.org/… @ .pytest_cache/README.md:8`（前两条是本仓自己的徽章与安全通道，按它改就得删徽章）
+（`research_audit` 对 `paper/main.pdf` 判 pass、无作者元数据 ⇒ 泄露只在源文件与笔记，不在交付 PDF。）
 
-### §3.5 【中】匿名化：源文件里有作者与未展开占位符，PDF 元数据反而是干净的
-```
-paper/main.tex:3    \usepackage[preprint]{tmlr}            <- preprint 选项 = 去匿名
-paper/main.tex:12   \author{Zewen Liu \\ Independent Researcher \\ \texttt{17353895263@163.com}}
-WORKING_NOTES_ARXIV.md:3  同样含 {{EMAIL_…}} 占位符
-```
-`scripts/check_tmlr_compliance.py` 已判红（exit 1，G1/G3 三条 finding）。而 `research_audit` 对 `paper/main.pdf` 的结论是 **pass**（11 页、`creator=LaTeX with hyperref`、无作者元数据）——说明泄露只在**源文件与工作笔记**，不在交付 PDF。两处需二选一：要么按 TMLR 匿名投稿（去掉 `[preprint]` 与 author 块），要么明确这是 preprint 并让 G1/G3 对 preprint 免检。
+### §3.9【中·行为】门禁有写副作用，且报告是「树的纯函数」
+`scripts/{scan_hallucination,check_writing_style,scan_stats_consistency,verify_taint,check_tmlr_compliance}.py` 都会 `out.write_text(report)` 到 `reports/`。跑门禁后 `reports/{compile,hallucination,stats,style,taint,tmlr}.md` 的 mtime 变为 `22:31:16–17`（`来源: ls --time-style=+%H:%M:%S`）。**好消息**：同一棵树重跑，产物逐字节相同（`cp` 后重跑 `diff -q` → 无差异），故这 6 个文件是「树的纯函数」，可安全重生成；它们开工前已是 `M`。
 
-### §3.6 【中】门禁假阳：TMLR 合规闸把仓库自己的 URL 判成违规
-`check_tmlr_compliance.py` G4 输出：
-```
-real url  https://github.com/aidless/agent-effort-r1/actions/workflows/static-checks.yml @ README.md:3
-real url  https://github.com/aidless/agent-effort-r1/security/advisories/new @ SECURITY.md:9
-real url  https://docs.pytest.org/en/stable/… @ .pytest_cache/README.md:8
-```
-前两条是本院仓库自己的徽章与安全通道，第三条是被 `--exclude-dir` 漏掉的缓存目录。若真按它改，会把 README 徽章删掉——典型「门禁要求你破坏正确性」的假阳。同类：`check_writing_style.py` exit 1，两条 finding 是 `paper/main.tex:113` 的 'proves' 与 `:142` 的 'guarantee'（措辞级，可改可接受）。
+### 六类逐类枚举（口径：全仓 61 个 .py + 5 个 workflow + `gates_config.json` 31 条）
+- **输入域**：坏 JSON / 缺字段 → 抛异常 → 非 0 → FAIL，fail-closed 正确；`file_exists`/`hash_matches` 亦 fail-closed。**命中 §3.3（坏正则打死全套）、§3.2（负索引）**。
+- **并发**：`grep -rn "threading\|asyncio\|multiprocess" scripts experiments analysis.py` 仅 `experiments/e1b_agent_primitives.py:231-234` 一个 loopback HTTP 服务线程与门禁无关；门禁是顺序 `subprocess.run`。但**生产者的写与读者的读存在竞态 → §3.4**。
+- **失败注入**：`script_runs` 的 `except TimeoutExpired` 判 FAIL（正确）；`stale_marker_absent` 缺文件判 PASS（**§3.1**）。
+- **资源上限**：每条 `script_runs` 有 `timeout`（默认 300 s，compile 900 s），合计 7500 s，无内存上限；机器侧磁盘 `/` 95.81% 触发 `resource-guard` crit（**§3.5 的物理后果**）。
+- **时序**：`stats.json` 非原子（§3.4）、`run-report.json` 陈旧（§3.7）、`gates_history.jsonl` 最后一条停在 `2026-09-12`（§3.5）。
+- **权限**：CLI 无鉴权/提权/凭据路径，不适用；但**依赖边界**上 7 条门禁依赖仓库外文件（§3.5），等同「无权限也要假装有」。
 
-### 其余三类：**已查，无命中**
-- **并发**：全仓无线程/async/多进程（`grep -rn "threading\|asyncio\|multiprocess" scripts experiments analysis.py` 无命中），门禁是顺序 `subprocess.run`，无竞态面。
-- **权限**：CLI 无鉴权/提权路径（无 sudo、无网络写、无凭据读取），不适用。
-- **输入域**：坏 JSON / 缺字段 → 抛异常 → `script_runs` 非 0 → FAIL，**fail-closed 正确**；`file_exists`/`hash_matches` 也是 fail-closed。唯一 fail-open 的就是 §3.1。
-- **资源上限**：`script_runs` 有 `timeout`（默认 300 s，compile gate 900 s），`except TimeoutExpired` 判 FAIL，正确。
+**裁决：采纳。7 条真漏洞全部带 path:line + 复现命令 + 复现输出；其中 §3.1/§3.2 如实标注为「潜在（engine 有、config 未用）」，不夸大为活跃漏洞。**
 
 ---
 
 ## 第 4 节：假设无限时间重审方案 —— **采纳**（最贵的决定错了，但迁移成本低）
 
-### 最贵的一个决定
-**把「这份稿子是否可信」写成「对 20 条散文正则 + 31 条（含 8 条指向仓库外绝对路径的）命令」的验收，而不是对产物做结构性断言。**
-证据：§3.2 的 8 条外部路径、§3.3 的措辞正则（`yields a modeled token-cost ratio of 3\.44`——作者改一个词就红，而真正要紧的 3.44 是否与 `results/` 一致，正则不管）、§3.6 的 G4 假阳。
-`research_numbers` 对这份稿子的实测也印证了这一点：`verdict=pass`，但 `paper_numbers=209 / data_numbers=0` —— **它一个数也没从 JSON 里对上，这个 pass 是空的**。真正的数值一致性来自 `analysis.py` 的 `wls_agreement`（`recompute checks passed: True`），那才是该当门禁的东西。
+### 最贵的那个决定
+**把「这份稿子可信吗」外包给「31 条门禁 + 散文正则」，却没有任何东西保证门禁在跑、也没有任何东西保证门禁判的是产物。** 三条硬证据互锁：
+1. 门禁**不在 CI**（§3.5，`grep` 0 命中），于是 23/23 → 18/31 的漂移无人知晓（`gates_history.jsonl` 最后一条 2026-09-12）。
+2. 31 条里有 7 条指向仓库外绝对路径，**永久红**，等于把信噪比压到 18/31；而 `script_runs` 合计 125.0 min，物理上进不了 CI（`来源: sum(timeout)`）。
+3. 真正的数值一致性靠 `analysis.py` 的 `wls_agreement`（`recompute checks passed: True`）与 `verify_claim_ledger.py`（在门禁里且 PASS），但 `scan_stats_consistency.py:4-6` 自己声明「**It does NOT recompute results from raw data … it verifies that the numbers the paper itself reports are coherent and APA-plausible**」——即「统计一致性门禁」只查内部自洽，**不查论文的 30 个 2 位小数是否等于 `results/` 里的值**（`来源: sed -n '1,10p' scripts/scan_stats_consistency.py` 与 `grep -oE "[0-9]+\.[0-9]+" paper/main.tex | wc -l` = 51 个数、30 个 2 位以上小数）。
+再叠加 `CLAIM_LEDGER.md` 表头自述：「**Scalar checks verify recomputation fields, not the truth of historical execution or a scientific contribution**」——连台账都不宣称判定真实性。三条合起来就是：**这套体系的产出是「一份能被机器判绿的稿子」，不是「一份被验证过的稿子」**。
 
-### 重做清单（含真该改 vs 只是更优雅）
+### 重做清单（真该改 vs 只是更优雅）
 | # | 决定 | 尤其 | 迁移成本 | 回滚点 |
 |---|---|---|---|---|
-| 1 | 门禁只跑**仓库内**脚本；外部技能脚本要么 vendor 进 `scripts/` 并记 hash，要么删掉该 check | **真该改**（现在 8/31 永久红，等于噪音） | 小：改配置 + 拷 4 个脚本 | `gates_config.json` 单文件回退 |
-| 2 | 措辞类断言改成**数值断言**（从 `results/` 现算再比），措辞留给 writing-style 的 WARN | **真该改** | 中：重写 eval/cases.jsonl 里 ~6 条 doc 类 | `eval/cases.jsonl` + `run-report.json` 一起回退 |
-| 3 | check 类型收敛到 4 种（`file_exists`/`script_runs`/`json_value_equals`/`hash_matches`），删掉 `stale_marker_absent`（语义被 `file_exists` + `script_runs` 覆盖） | 真该改（它正是 §3.1 失效开放的那一个） | 小 | 单文件 |
-| 4 | CI 挂 `run_acceptance_gates.py`（allowlist 已绿的 check） | 真该改 | 小：一个 workflow 步骤 | 删步骤 |
-| 5 | 把 `anc/` 归档改用 git tag/分支承载 | 只是更优雅 | 中（要迁历史） | 无需 |
+| 1 | 门禁只跑**仓库内**脚本：外部 4 个技能脚本 vendor 进 `scripts/` 并记 sha256，或删掉该 check | **真该改**（7/31 永久红 = 噪音） | 小：改配置 + 拷 4 文件 | `gates_config.json` 单文件回退 |
+| 2 | CI 挂 `run_acceptance_gates.py`（allowlist 已绿的 check；先拆 compile gate 到独立 workflow 避开 900 s） | **真该改**（不回 CI，漂移永不可见） | 中：拆 workflow + allowlist | 删步骤 + 还原 yml |
+| 3 | 把「统计一致性」从散文正则升级为**结构性断言**：从 `results/stats.json` 现算再比论文数值（约 30 个数） | **真该改**（这是「可信」的定义） | 中：新增 1 个 `json_value_equals` 循环或脚本 | 新脚本可整文件删除 |
+| 4 | 检查类型收敛：6 类里只用 2 类（`file_exists`/`script_runs`），`stale_marker_absent`/`json_value_equals`/`hash_matches`/`zip_entries_include` 要么补齐反证要么删 | 真该改（§3.1/§3.2 正是未用类型里的 bug） | 小 | 单文件 |
+| 5 | `stats.json` 原子写（`tempfile`+`os.replace`） | 真该改（§3.4 已复现 0 字节态） | 极小：3 行 | `analysis.py` 单点回退 |
+| 6 | 把 `anc/`（2.6M、25 文件、1436 行 py）改由 git tag 承载 | 只是更优雅 | 中（迁历史） | 无需 |
 
-与第 1 节交叉：**这些改动都不影响「2.77× 已是天花板」**——它们改的是门禁的可信度，不是运行时性能。
+与第 1/2 节交叉：**以上没有一条改变「4.01× 已是天花板」或「删一半=删证据」**——它们改的是门禁的可信度，不是运行时性能或代码体积。与第 5 节交叉：P1–P4 就是上表 1/2/5/3 的落地。
 
 ---
 
-## 第 5 节：顶级工程师打磨 —— **采纳 5 项**（1 项已完成）
+## 第 5 节：顶级工程师打磨 —— **采纳 5 项**（只列有判据差距的）
 
-| 项 | 现状证据 | 改法 | 验证方式 | 状态 |
-|---|---|---|---|---|
-| P0 共享证据路径 | §3.4 `FATAL: source hash drift`，门禁永久红 | 探测两种布局 | 重生成产物与 HEAD 逐字节相同 + 19/31 | **已修 `a79fbf3`** |
-| P1 `stale_marker_absent` fail-open | §3.1 复现 3/3 PASS exit 0 | 文件不存在即 FAIL（2 行） | 复现脚本从 exit 0 变 exit 1 | 待做 |
-| P2 外部绝对路径门禁 | §3.2 8 条 FAIL 指向 `/home/liuzewen/.agents/…` | vendor 或删除 | `gates_config.json` 内 0 条绝对路径 | 待做 |
-| P3 过期 `run-report.json` | §3.3 20/20 vs 19/20 | CI 里重生成；或提交前 `git diff --exit-code` 检查 | 报告与树同版本 | 待做 |
-| P4 匿名化二选一 | §3.5 `[preprint]` + author 块 + 占位符 | 按投稿口径定，然后让 G1/G3 可配置 | `check_tmlr_compliance.py` exit 0 或明确豁免 | 待做 |
-| P5 `evidence_manifest.json` 刷新 | 20 条 `hash mismatch`（analysis.py、e1_tool_latency.py、main.aux…，均为清单快照之后的已提交改动） | `python3 scripts/build_evidence_manifest.py .` 重生成 | `--verify` exit 0 | 待做（本轮未动，避免连带改动 20 个哈希） |
+| 项 | 现状证据（可复算） | 改法 | 判据（怎么算做到了） |
+|---|---|---|---|
+| P1 门禁外部路径 | 7 条 `cmd[1]` 指向 `/home/liuzewen/.agents/…`，`ls` 不存在（`gates_config.json:230,242,258,269,286,297,314`） | vendor 或删除 | `grep -c "/home/liuzewen/.agents" gates_config.json` = 0，且 `run_acceptance_gates` 从 18/31 → ≥25/31 |
+| P2 门禁进 CI | `grep -rn run_acceptance_gates .github/workflows/` = 0 | 加 workflow 步骤 + allowlist | 该 workflow 在 PR 上跑，故意弄红一条必 FAIL |
+| P3 `--selftest` 反证覆盖 | 6 类 check 只测 `file_exists` present/absent（`run_acceptance_gates.py:94-95,113`），实测 `selftest: file_exists present=True absent=False: PASS` | 补 5 类注入反证（stale_marker 缺文件必 FAIL 等） | `--selftest` 输出 `6/6 types`，且 §3.1 复现脚本从 `exit 0` 变 `exit 1` |
+| P4 `stats.json` 原子写 | §3.4 复现 `min_size_seen=0` + `JSONDecodeError` | `tempfile`+`os.replace` | 同一 race 脚本复现 `min_size_seen=24892`、无 `JSONDecodeError` |
+| P5 过期绿报告 | `eval/run-report.json` 20/20 vs 实测 19/20 | CI 内重生成；或提交前 `git diff --exit-code` 校验 | 报告与树同版本，`DOC-02` 与 `paper/main.tex` 措辞同步 |
 
-补充（可测试性）：`run_acceptance_gates.py --selftest` 只覆盖 `file_exists` 的 present/absent 两种，**6 种 check 里 4 种没有反证**；§3.1 这个 bug 正好落在没反证的那 3 种里。
+补充（可测试性结论）：**engine 实现了 6 种 check，config 只用 2 种，selftest 只覆盖 1 种**（`来源: run_acceptance_gates.py:41-68` 与 `Counter(x["type"] for x in checks)`）。§3.1/§3.2 两个 bug 正好落在「实现了但没反证、也没在用」的那 4 种里——这不是巧合，是没有反证的门就会烂。
 
 ---
 
 ## 待办 / 未做
 
-1. **[高] P1** `stale_marker_absent` 改 fail-closed —— 复现脚本已备（`/tmp/fq_effort/gates_repro/`），期望「3/3 PASS exit 0」变「1 PASS 1 FAIL exit 1」。
-2. **[高] P2** 8 条外部路径 check：`gates_config.json` 里 grep `/home/liuzewen/.agents` 应为 0 行。
-3. **[高] P3** `eval/run-report.json` 重生成并纳入 CI，禁止提交与树不一致的绿报告。
-4. **[中] P5** 刷新 `evidence_manifest.json`（会把当前 20 条 hash mismatch 一并消掉，需单独一个 commit 便于回滚）。
-5. **[中] P4** 定匿名口径（preprint 还是 TMLR 双盲），再决定 G1/G3 的豁免方式。
-6. **[中]** `run_acceptance_gates.py --selftest` 补 `stale_marker_absent`/`hash_matches`/`json_value_equals`/`script_runs` 四种注入反证。
-7. **[低]** `scripts/stats.py:54` 与 `analysis.py:52` 的 scipy 依赖可去（2.77×，等价性已用 15 组 (k,n)、最大差 4.44e-16 证明），但会动 `results/stats.json` 的 13 个 ULP 末位 —— 需作者确认后再做。
-8. **[低]** `eval/run_cases.py` 的 SP-01 单条占 1.6 s（scipy 导入），与第 7 项同源。
-9. **[未做]** `paper/main.tex` 的 12 个未提交改动属于作者在途工作，本轮不触碰（`main.pdf` / `tables/allocation.tex` 同理）。
-10. **[未测量]** 真实 LLM 端点相关数字（`h4_real_llm_gx_qwen3_*`）本轮未重跑（需端点与长跑，超出亚分钟/CPU 约束），全部沿用 `results/` 中的记录值。
+1. **[高]** P1：`gates_config.json` 去绝对路径（7 条），目标是 0 条 + 门禁从 18/31 升到 ≥25/31。
+2. **[高]** P3：`stale_marker_absent` 改 fail-closed（`pp.exists()` 为 False 即 FAIL，2 行）；复现脚本 `/tmp/fq_effort_repro/g.json` 期望由 `2/2 PASS exit 0` 变 `1 PASS 1 FAIL exit 1`。
+3. **[高]** `eval/run_cases.py:104` 正则加 try，逐条隔离（§3.3）。
+4. **[高]** P4：`analysis.py:252` 改原子写（§3.4）。
+5. **[高]** P5 + P2：`eval/run-report.json` 重生成并纳入 CI；`run_acceptance_gates` 进 CI（allowlist）。
+6. **[中]** P4-b 匿名单轨：按 TMLR 双盲去掉 `[preprint]` 与 author 块（`paper/main.tex:3,12`），或明确 preprint 并让 G1/G3 对 preprint 免检；G4 加白名单（本仓 URL）。
+7. **[中]** §3.6 自指：`scan_hallucination.py:225-230` 对「过程文档（`notes/`）引用的仓库外脚本」应豁免，否则写报告即弄红门禁。
+8. **[中]** 刷新 `evidence_manifest.json`：`--verify` 现 `20 FAIL`（`analysis.py`、`experiments/*`、`paper/main.*` 均为清单快照后的已提交改动），需单独 commit 便于回滚。
+9. **[低]** 删 `scripts/stats.py` 那 7 个死函数（-283 行，回归已验绿）；`scripts/stats.py:54` 与 `analysis.py:52` 去 scipy（4.01×，13 个 ULP 末位需作者确认）。
+10. **[未做]** `paper/main.tex` 等 11 个在途改动属作者工作，本轮零触碰。
+11. **[未测量]** 真实 LLM 端点数字（`h4_real_llm_gx_qwen3_*`）需端点与长跑，超出亚分钟/CPU 约束，沿用 `results/` 记录值。
+
+**一句话总结：五问里第 1、2 条都不采纳（实测天花板 4.01×、删一半只能是证据面），第 3、4、5 条采纳；最贵的错不是性能也不是体积，而是「可信度」被写成一套从不进 CI、7 条永久红、且只查内部自洽的门禁——今天它就停在 18/31 而无人知晓，还被一份自己弄红门禁的报告照着。**
