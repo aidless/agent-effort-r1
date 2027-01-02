@@ -44,3 +44,5 @@ Retained records still contain the rented-host workspace prefix used when they w
 `requirements.txt` pins the remote execution host (Python 3.10.12, numpy 2.2.6, scipy 1.15.3, Pillow 11.1.0). Pillow is not imported by the two recompute commands. pytest is not in the lock.
 
 `python3 scripts/build_evidence_manifest.py . --verify evidence_manifest.json` is not a green check: the manifest still lists `paper/main.aux`, `paper/main.log`, and `paper/main.out`, and those files are absent. They were not recreated.
+
+[Earlier technical notes and dated results](https://github.com/aidless/agent-effort-r1/blob/e8f39654f152d386594a9ecdf9c42a75ce92b93f/README.md)
