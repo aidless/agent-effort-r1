@@ -1,8 +1,10 @@
 name: static-checks
 
-# Deterministic, offline checks: Python syntax across the tree + JSON well-formedness.
-# Deliberately does not install third-party dependencies, so it cannot fail for
-# environment reasons — it only catches broken source or corrupted data files.
+# Deterministic offline checks.
+# Syntax and JSON steps use the standard library only.
+# The pytest step installs the pinned numpy and scipy that analysis.py imports,
+# plus pytest, then runs the README command: pytest -q tests.
+# That command is the offline recompute check. It does not rerun model episodes.
 on:
   push:
     branches: ["main"]
@@ -12,12 +14,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   syntax-and-json:
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.11"
       - name: Compile Python sources
