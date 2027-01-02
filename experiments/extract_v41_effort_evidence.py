@@ -34,8 +34,22 @@ REPORT_LOCAL = os.path.join(PAPER_DIR, "evidence", "V41FLASH_TechReport.txt")
 # Fallback to the shared source tree (the queue keeps ONE authoritative copy so
 # line numbers cannot drift).  The SHA-256 check below fails closed, so a
 # drifted or substituted copy can never silently validate.
-REPORT_SHARED = os.path.normpath(
-    os.path.join(PAPER_DIR, os.pardir, "_shared", "evidence", "V41FLASH_TechReport.txt")
+# Two layouts exist in practice: the paper checked out INSIDE the papers queue
+# (../_shared) and the paper checked out NEXT TO the queue (../papers/_shared).
+# Probing both keeps the authoritative copy reachable after a relocation; the
+# SHA-256 check below still fails closed when neither candidate is the real file.
+REPORT_SHARED_CANDIDATES = [
+    os.path.normpath(
+        os.path.join(PAPER_DIR, os.pardir, "_shared", "evidence", "V41FLASH_TechReport.txt")
+    ),
+    os.path.normpath(
+        os.path.join(
+            PAPER_DIR, os.pardir, "papers", "_shared", "evidence", "V41FLASH_TechReport.txt"
+        )
+    ),
+]
+REPORT_SHARED = next(
+    (c for c in REPORT_SHARED_CANDIDATES if os.path.exists(c)), REPORT_SHARED_CANDIDATES[0]
 )
 if os.environ.get("V41_REPORT_TXT"):
     REPORT, REPORT_SOURCE = os.environ["V41_REPORT_TXT"], "env:V41_REPORT_TXT"
