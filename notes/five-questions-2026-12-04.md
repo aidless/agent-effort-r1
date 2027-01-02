@@ -112,7 +112,7 @@ RESULT min_size_seen=0 samples=297 parse_fail_on_small=JSONDecodeError: Expectin
 即任何「同时读 `results/stats.json` 的门禁/监控」都可能撞到空文件并判红。改法：`tempfile` 同目录写 + `os.replace`（仓库已有多处 `tempfile` 用法可参照 `scripts/verify_taint.py:168-169`）。
 
 ### §3.5【高·活跃】7 条门禁指向仓库外绝对路径，且 CI 从不跑门禁
-`gates_config.json:230,242,258,269,286,297,314` 的 `cmd[1]` 是 `/home/liuzewen/.agents/skills/paper-writing-agent/scripts/{extract_novelty_claims,novelty_prescan,novelty_claim_search_gate,freshness_drift}.py`，该目录实测 `ls: cannot access …: No such file or directory`（展开为 7 个 FAIL）。
+`gates_config.json:230,242,258,269,286,297,314` 的 `cmd[1]` 是 `~/.agents/skills/paper-writing-agent/scripts/{extract_novelty_claims,novelty_prescan,novelty_claim_search_gate,freshness_drift}.py`，该目录实测 `ls: cannot access …: No such file or directory`（展开为 7 个 FAIL）。
 更贵的是没人发现：`.github/workflows/static-checks.yml` 三步只有 `compileall` + JSON 合法性 + `pytest -q tests`（`来源: sed -n '24,90p' .github/workflows/static-checks.yml`），`pr-checks.yml` 只有 `python -m compileall -q .`；`grep -rn "run_acceptance_gates\|gates_config" .github/workflows/` → **0 命中**。
 漂移留痕：`gates_history.jsonl` 20 条，最后一条 `2026-09-12T23:54:52+0800 n_checks=23 n_pass=23 all_pass=True config_sha256=ac3167cc3f8f…`；今天同一套门禁 `TOTAL: 18/31 PASS`，配置 hash 变成 `8ad1dbccfa5e…`（`来源: tail -1 gates_history.jsonl` 与实跑输出）。**从 23/23 掉到 18/31，没有任何人/机器被通知。**
 附：`script_runs` 超时合计 `7500 s = 125.0 min`（max 900 s = compile gate），`来源: sum(c.get("timeout",300) for c in checks)`——即真的跑一遍要 2 小时，这正是它进不了 CI 的物理原因。
@@ -183,7 +183,7 @@ grep -c -F "yields a modeled token-cost ratio of 3.44" paper/main.tex           
 
 | 项 | 现状证据（可复算） | 改法 | 判据（怎么算做到了） |
 |---|---|---|---|
-| P1 门禁外部路径 | 7 条 `cmd[1]` 指向 `/home/liuzewen/.agents/…`，`ls` 不存在（`gates_config.json:230,242,258,269,286,297,314`） | vendor 或删除 | `grep -c "/home/liuzewen/.agents" gates_config.json` = 0，且 `run_acceptance_gates` 从 18/31 → ≥25/31 |
+| P1 门禁外部路径 | 7 条 `cmd[1]` 指向 `~/.agents/…`，`ls` 不存在（`gates_config.json:230,242,258,269,286,297,314`） | vendor 或删除 | `grep -c "~/.agents" gates_config.json` = 0，且 `run_acceptance_gates` 从 18/31 → ≥25/31 |
 | P2 门禁进 CI | `grep -rn run_acceptance_gates .github/workflows/` = 0 | 加 workflow 步骤 + allowlist | 该 workflow 在 PR 上跑，故意弄红一条必 FAIL |
 | P3 `--selftest` 反证覆盖 | 6 类 check 只测 `file_exists` present/absent（`run_acceptance_gates.py:94-95,113`），实测 `selftest: file_exists present=True absent=False: PASS` | 补 5 类注入反证（stale_marker 缺文件必 FAIL 等） | `--selftest` 输出 `6/6 types`，且 §3.1 复现脚本从 `exit 0` 变 `exit 1` |
 | P4 `stats.json` 原子写 | §3.4 复现 `min_size_seen=0` + `JSONDecodeError` | `tempfile`+`os.replace` | 同一 race 脚本复现 `min_size_seen=24892`、无 `JSONDecodeError` |
